@@ -2,7 +2,7 @@
 
 Containers:
   - chat_sessions: session metadata (id, title, created_at, updated_at, message_count)
-  - chat_messages: individual messages per session (session_id, role, content, sources, timestamp)
+  - chat_messages: owner-scoped messages (session_id, user_id, role, content, sources, timestamp)
   - insights:      generated insights per dataset (dataset_id, insights, generated_at)
 """
 
@@ -13,6 +13,7 @@ from typing import Optional
 
 from azure.identity import DefaultAzureCredential
 from azure.cosmos import CosmosClient, PartitionKey
+from azure.cosmos.exceptions import CosmosResourceNotFoundError
 
 from src.api.config import get_settings
 
@@ -132,6 +133,17 @@ class CosmosService:
             logger.warning(f"Failed to list sessions: {e}")
             return []
 
+    def session_exists(self, session_id: str, user_id: str) -> bool:
+        """Check ownership independently of the recent-history limit."""
+        if not self.available:
+            raise RuntimeError("Cosmos DB is unavailable")
+        try:
+            container = self._db.get_container_client(self.SESSIONS_CONTAINER)
+            container.read_item(item=session_id, partition_key=user_id)
+            return True
+        except CosmosResourceNotFoundError:
+            return False
+
     def update_session(self, session_id: str, user_id: str, title: Optional[str] = None,
                        message_count: Optional[int] = None) -> bool:
         """Update session metadata (title, message count)."""
@@ -162,9 +174,12 @@ class CosmosService:
 
             # Delete all messages in session
             messages = self._db.get_container_client(self.MESSAGES_CONTAINER)
-            query = "SELECT c.id FROM c WHERE c.session_id = @sid"
+            query = "SELECT c.id FROM c WHERE c.session_id = @sid AND c.user_id = @user_id"
             items = list(messages.query_items(
-                query, parameters=[{"name": "@sid", "value": session_id}],
+                query, parameters=[
+                    {"name": "@sid", "value": session_id},
+                    {"name": "@user_id", "value": user_id},
+                ],
                 partition_key=session_id,
             ))
             for item in items:
@@ -197,7 +212,7 @@ class CosmosService:
             logger.warning(f"Failed to add message: {e}")
             return None
 
-    def get_messages(self, session_id: str) -> list[dict]:
+    def get_messages(self, session_id: str, user_id: str) -> list[dict]:
         """Get all messages in a session, in saved order."""
         if not self.available:
             return []
@@ -205,11 +220,14 @@ class CosmosService:
             container = self._db.get_container_client(self.MESSAGES_CONTAINER)
             query = (
                 "SELECT c.id, c.role, c.content, c.sources, c.timestamp, c[\"order\"] AS position "
-                "FROM c WHERE c.session_id = @sid"
+                "FROM c WHERE c.session_id = @sid AND c.user_id = @user_id"
             )
             items = list(container.query_items(
                 query,
-                parameters=[{"name": "@sid", "value": session_id}],
+                parameters=[
+                    {"name": "@sid", "value": session_id},
+                    {"name": "@user_id", "value": user_id},
+                ],
                 partition_key=session_id,
             ))
             # Sort by the saved position (timestamps can tie or come from the client), then timestamp.
@@ -222,30 +240,33 @@ class CosmosService:
             logger.warning(f"Failed to get messages: {e}")
             return []
 
-    def save_messages_bulk(self, session_id: str, messages: list[dict]) -> bool:
+    def save_messages_bulk(self, session_id: str, messages: list[dict], user_id: str) -> bool:
         """Save multiple messages at once (for batch save from frontend)."""
         if not self.available:
             return False
         try:
+            if not self.session_exists(session_id, user_id):
+                raise PermissionError("Chat session not found or access denied")
             container = self._db.get_container_client(self.MESSAGES_CONTAINER)
 
-            # Clear existing messages for this session
-            existing = "SELECT c.id FROM c WHERE c.session_id = @sid"
+            # Ownerless legacy messages cannot safely be attributed to this user.
+            existing = "SELECT c.id FROM c WHERE c.session_id = @sid AND c.user_id = @user_id"
             old = list(container.query_items(
-                existing, parameters=[{"name": "@sid", "value": session_id}],
+                existing, parameters=[
+                    {"name": "@sid", "value": session_id},
+                    {"name": "@user_id", "value": user_id},
+                ],
                 partition_key=session_id,
             ))
             for item in old:
-                try:
-                    container.delete_item(item=item["id"], partition_key=session_id)
-                except Exception as e:
-                    logger.warning(f"Failed to delete message {item.get('id', '?')}: {e}")
+                container.delete_item(item=item["id"], partition_key=session_id)
 
             # Insert new messages
             for i, msg in enumerate(messages):
                 container.create_item({
                     "id": str(uuid.uuid4()),
                     "session_id": session_id,
+                    "user_id": user_id,
                     "role": msg.get("role", "user"),
                     "content": msg.get("content", ""),
                     "sources": msg.get("sources", []),

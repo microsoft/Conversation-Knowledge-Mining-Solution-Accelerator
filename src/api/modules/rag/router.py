@@ -46,8 +46,7 @@ async def save_chat(body: SaveChatRequest, user: User = Depends(get_current_user
     user_id = user.user_id
     try:
         from src.api.storage.db_service import db_service
-        sessions = db_service.list_sessions(user_id)
-        session_exists = any(s["id"] == body.session_id for s in sessions)
+        session_exists = db_service.session_exists(body.session_id, user_id)
 
         resolved_title = None
         if not session_exists:
@@ -81,11 +80,11 @@ async def save_chat(body: SaveChatRequest, user: User = Depends(get_current_user
 
 
 @router.get("/chat/load/{session_id}")
-async def load_chat(session_id: str):
+async def load_chat(session_id: str, user: User = Depends(get_current_user)):
     """Load chat messages."""
     try:
         from src.api.storage.db_service import db_service
-        messages = db_service.get_messages(session_id)
+        messages = db_service.get_messages(session_id, user.user_id)
         return {"messages": messages}
     except Exception as e:
         logger.warning(f"Failed to load chat session '{session_id}': {e}")

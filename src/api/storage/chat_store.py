@@ -79,6 +79,28 @@ class ChatStore:
             sql._refresh_token()
             return []
 
+    def session_exists(self, session_id: str, user_id: str) -> bool:
+        """Check ownership independently of the recent-history limit."""
+        sql = self._get_sql()
+        if not sql.available:
+            raise RuntimeError("Azure SQL is unavailable")
+        conn = None
+        try:
+            conn = sql._get_connection()
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id FROM chat_sessions WHERE id = ? AND user_id = ?",
+                session_id, user_id,
+            )
+            return cursor.fetchone() is not None
+        except Exception as e:
+            logger.warning(f"Failed to get session: {e}")
+            sql._refresh_token()
+            raise
+        finally:
+            if conn is not None:
+                conn.close()
+
     def update_session(self, session_id: str, user_id: str, title: Optional[str] = None, message_count: Optional[int] = None) -> bool:
         sql = self._get_sql()
         if not sql.available:
@@ -149,7 +171,7 @@ class ChatStore:
             sql._refresh_token()
             return None
 
-    def get_messages(self, session_id: str) -> list[dict]:
+    def get_messages(self, session_id: str, user_id: str) -> list[dict]:
         sql = self._get_sql()
         if not sql.available:
             return []
@@ -158,8 +180,10 @@ class ChatStore:
             cursor = conn.cursor()
             cursor.execute(
                 # save_messages_bulk writes a whole session at once, so timestamps can tie; sort_order keeps the order.
-                "SELECT id, role, content, sources, timestamp FROM chat_messages WHERE session_id = ? ORDER BY sort_order ASC, timestamp ASC",
-                session_id,
+                "SELECT m.id, m.role, m.content, m.sources, m.timestamp "
+                "FROM chat_messages m JOIN chat_sessions s ON s.id = m.session_id "
+                "WHERE m.session_id = ? AND s.user_id = ? ORDER BY m.sort_order ASC, m.timestamp ASC",
+                session_id, user_id,
             )
             rows = cursor.fetchall()
             conn.close()
