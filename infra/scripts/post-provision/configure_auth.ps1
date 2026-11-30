@@ -288,8 +288,6 @@ function Invoke-Main {
     if ($Phase -eq "PostProvision") {
         Set-DeployerAdminRole -AppClientId $application.appId -Caller $account.user
         $backendSettings = @("AZURE_AD_TENANT_ID=$($account.tenantId)", "AZURE_AD_CLIENT_ID=$($application.appId)")
-        $adminKey = Get-AzdEnvValue "ADMIN_API_KEY"
-        if ($adminKey) { $backendSettings += "ADMIN_API_KEY=$adminKey" }
         Invoke-Az (@(
             "webapp", "config", "appsettings", "set", "--resource-group", $rg, "--name", $backend,
             "--settings"
