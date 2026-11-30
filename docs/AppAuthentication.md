@@ -139,11 +139,7 @@ admin key. PostProvision assigns the deployer `Admin`; `setup-data.ps1` verifies
 the API reports that role before changing data. Rerunning the scripts uses the
 same Azure CLI identity. If an older cached token lacks the role, sign out/in
 with Azure CLI and retry; sign out/in in the UI to refresh its token as well.
-Direct Python child-script runs require `KM_API_ACCESS_TOKEN` for this API.
 
-The backend still supports an explicitly configured optional `ADMIN_API_KEY`
-for separate service integrations, but `azd up` no longer generates one and
-the data scripts ignore existing keys.
 The key grants Admin access: protect it as a secret, rotate it when necessary,
 and never include it in frontend settings or source control. An unset key
 disables key-based access; an incorrect key returns HTTP 401.
