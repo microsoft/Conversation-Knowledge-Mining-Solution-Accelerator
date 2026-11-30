@@ -22,16 +22,19 @@ configuration never enables anonymous access. Client-supplied
   app roles, and Azure CLI scope preauthorization.
 - **PostProvision:** adds the deployed frontend's **SPA** redirect URI and synchronizes
   the API's `AZURE_AD_*` settings and frontend's `APP_AZURE_AD_*` settings, then
-  restarts both App Services. It assigns the signed-in Azure CLI deployer the
-  `Admin` app role so the same identity can upload/manage data from the UI and scripts.
+  restarts both App Services. It assigns the signed-in Azure CLI user or service principal the
+  `Admin` app role for data-management scripts; user deployers can also manage data
+  from the UI.
   Existing redirects, roles, and other users' assignments are preserved.
 
 Azure CLI and azd must both be signed in to the deployment tenant. The caller needs
 permission to create/manage Entra app registrations and service principals, plus
 App Service configuration permissions and permission to assign Entra application
 roles (for example, Application Administrator or Cloud Application Administrator).
-Both tools must use the same deployment user; service-principal-only Azure CLI
-sign-in is not supported for assigning the deployer's user role.
+Both tools must use the same deployment identity. Interactive user sign-in receives
+the user `Admin` role; service-principal sign-in
+receives the application `Admin` role. An existing `Admin` role must support the
+deployment identity's member type.
 A tenant mismatch or permission failure stops deployment. No client secret is created.
 Only the deployer is automatically assigned `Admin`; assign other users/groups to
 `Reader`, `Contributor`, or `Admin` explicitly. Roleless users remain read-only.
@@ -134,18 +137,18 @@ passes the IDs to both containers. There is no sample-user authentication mode.
 
 ## Scripts and service identities
 
-Deployment data scripts use the signed-in user's Entra access token, not an
+Deployment data scripts use the signed-in Azure CLI identity's Entra access token, not an
 admin key. PostProvision assigns the deployer `Admin`; `setup-data.ps1` verifies
 the API reports that role before changing data. Rerunning the scripts uses the
 same Azure CLI identity. If an older cached token lacks the role, sign out/in
 with Azure CLI and retry; sign out/in in the UI to refresh its token as well.
 
-The key grants Admin access: protect it as a secret, rotate it when necessary,
-and never include it in frontend settings or source control. An unset key
-disables key-based access; an incorrect key returns HTTP 401.
-Without `-ResourceGroupName`, `setup-data.ps1` reads the authentication IDs from
-process environment variables first, then azd or `.env`. With an explicit resource
-group, it reads authentication settings only from that group's deployed backend.
+Standalone `connect-data.ps1` also acquires and exports an API token before
+registering the source in SQL. Missing authentication IDs or token acquisition
+failures stop registration. It resolves IDs from the process environment, azd,
+then `.env`; an explicit resource group instead supplies the backend's settings
+and URL. Without an explicit group, `BACKEND_URL` takes precedence over
+`API_APP_URL`, with localhost used when neither is configured.
 
 For app-only access, assign an application app role and configure the `idtyp`
 optional **access-token** claim on the API registration. App-only tokens must

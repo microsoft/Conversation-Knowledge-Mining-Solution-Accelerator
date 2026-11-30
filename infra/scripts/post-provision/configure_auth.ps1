@@ -7,7 +7,7 @@
     PreProvision saves the subscription, tenant, and client IDs in the selected azd
     environment before production startup. PostProvision also adds the frontend SPA
     redirect URI and synchronizes authentication settings on both App Services.
-    PostProvision assigns the signed-in Azure CLI user the Admin app role.
+    PostProvision assigns the signed-in Azure CLI user or service principal the Admin app role.
     No client secret is created.
 .EXAMPLE
     ./infra/scripts/post-provision/configure_auth.ps1 -Phase PreProvision
@@ -110,19 +110,30 @@ function Get-DeploymentAppName {
 }
 
 function Set-DeployerAdminRole {
-    param([string]$AppClientId)
-    $userId = Invoke-Az @("ad", "signed-in-user", "show", "--query", "id", "--output", "tsv")
-    Assert-Guid $userId "Signed-in deployer user ID"
+    param([string]$AppClientId, [psobject]$Caller)
+    if ($Caller.type -eq "user") {
+        $principalId = Invoke-Az @("ad", "signed-in-user", "show", "--query", "id", "--output", "tsv")
+        $memberType = "User"
+        $collection = "users"
+    } elseif ($Caller.type -eq "servicePrincipal") {
+        Assert-Guid $Caller.name "Deployment service principal client ID"
+        $principalId = Invoke-Az @("ad", "sp", "show", "--id", $Caller.name, "--query", "id", "--output", "tsv")
+        $memberType = "Application"
+        $collection = "servicePrincipals"
+    } else {
+        throw "Unsupported Azure CLI deployment identity. Sign in as a user or service principal."
+    }
+    Assert-Guid $principalId "Signed-in deployer object ID"
     for ($attempt = 0; $attempt -lt 12; $attempt++) {
         $sp = Invoke-Az @("ad", "sp", "show", "--id", $AppClientId, "--output", "json") | ConvertFrom-Json
-        $role = $sp.appRoles | Where-Object { $_.value -ceq "Admin" -and $_.isEnabled -and $_.allowedMemberTypes -contains "User" } |
+        $role = $sp.appRoles | Where-Object { $_.value -ceq "Admin" -and $_.isEnabled -and $_.allowedMemberTypes -contains $memberType } |
             Select-Object -First 1
         if ($role) { break }
         Start-Sleep -Seconds 5
     }
-    if (-not $role) { throw "The Admin app role has not propagated to the enterprise application. Retry PostProvision." }
+    if (-not $role) { throw "The Admin app role must support $memberType and propagate to the enterprise application. Retry PostProvision." }
     Assert-Guid $sp.id "Enterprise application object ID"
-    $url = "https://graph.microsoft.com/v1.0/users/$userId/appRoleAssignments"
+    $url = "https://graph.microsoft.com/v1.0/$collection/$principalId/appRoleAssignments"
     while ($url) {
         $page = Invoke-Az @("rest", "--method", "get", "--url", $url, "--output", "json") | ConvertFrom-Json
         if ($page.value | Where-Object { $_.resourceId -eq $sp.id -and $_.appRoleId -eq $role.id }) {
@@ -133,7 +144,7 @@ function Set-DeployerAdminRole {
     }
     $file = New-TemporaryFile
     try {
-        @{ principalId = $userId; resourceId = $sp.id; appRoleId = $role.id } |
+        @{ principalId = $principalId; resourceId = $sp.id; appRoleId = $role.id } |
             ConvertTo-Json -Compress | Set-Content -LiteralPath $file.FullName -Encoding utf8 -NoNewline
         Invoke-Az @(
             "rest", "--method", "post", "--url", "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo",
@@ -278,7 +289,7 @@ function Invoke-Main {
     }
 
     if ($Phase -eq "PostProvision") {
-        Set-DeployerAdminRole -AppClientId $application.appId
+        Set-DeployerAdminRole -AppClientId $application.appId -Caller $account.user
         $backendSettings = @("AZURE_AD_TENANT_ID=$($account.tenantId)", "AZURE_AD_CLIENT_ID=$($application.appId)")
         $adminKey = Get-AzdEnvValue "ADMIN_API_KEY"
         if (-not $adminKey -and $GenerateAdminApiKey) {
