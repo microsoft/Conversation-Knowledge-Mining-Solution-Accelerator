@@ -65,7 +65,7 @@ MOCK_AZURE = r"""
         $global:LASTEXITCODE = 0
         if ($args[0] -eq 'account') {
             if ($args[1] -eq 'show') {
-                return (@{ id = $script:Subscription; tenantId = $script:Tenant } | ConvertTo-Json)
+                return (@{ id = $script:Subscription; tenantId = $script:Tenant; user = @{ type = 'user' } } | ConvertTo-Json)
             }
             if ($args[1] -eq 'set') { $script:Subscription = $args[3]; return }
         }
@@ -75,14 +75,26 @@ MOCK_AZURE = r"""
             if ($args[2] -eq 'update') { return }
         }
         if ($args[0] -eq 'ad' -and $args[1] -eq 'sp') {
+            if ($args[2] -eq 'show') {
+                return (@{
+                    id = '66666666-6666-4666-8666-666666666666'
+                    appRoles = $script:Application.appRoles
+                } | ConvertTo-Json -Depth 12)
+            }
             if ($args[2] -eq 'list') {
                 if ($script:SpExists) { return '66666666-6666-4666-8666-666666666666' }
                 return ''
             }
             if ($args[2] -eq 'create') { $script:SpExists = $true; return }
         }
+        if ($args[0] -eq 'ad' -and $args[1] -eq 'signed-in-user' -and $args[2] -eq 'show') {
+            return '33333333-3333-4333-8333-333333333333'
+        }
         if ($args[0] -eq 'rest') {
             if ($script:FailGraph) { $global:LASTEXITCODE = 1; return }
+            $method = $args[[Array]::IndexOf($args, '--method') + 1]
+            if ($method -eq 'get') { return '{"value":[]}' }
+            if ($method -eq 'post') { return }
             $index = [Array]::IndexOf($args, '--body')
             $body = Get-Content -LiteralPath $args[$index + 1].Substring(1) -Raw | ConvertFrom-Json -AsHashtable
             $script:Patches += $body

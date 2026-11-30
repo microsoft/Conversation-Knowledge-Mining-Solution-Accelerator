@@ -151,25 +151,34 @@ class ChatStore:
 
     # --- Messages ---
 
-    def add_message(self, session_id: str, role: str, content: str, sources: Optional[list] = None) -> Optional[dict]:
+    def add_message(self, session_id: str, role: str, content: str,
+                    sources: Optional[list] = None, *, user_id: str) -> Optional[dict]:
         sql = self._get_sql()
         if not sql.available:
             return None
+        conn = None
         try:
+            if not user_id or not user_id.strip():
+                raise ValueError("Chat message owner is required")
             msg_id = str(uuid.uuid4())
             conn = sql._get_connection()
             cursor = conn.cursor()
+            self._require_session_owner(cursor, session_id, user_id)
             cursor.execute(
                 "INSERT INTO chat_messages (id, session_id, role, content, sources) VALUES (?,?,?,?,?)",
                 msg_id, session_id, role, content, json.dumps(sources or []),
             )
             conn.commit()
-            conn.close()
             return {"id": msg_id, "session_id": session_id, "role": role, "content": content}
         except Exception as e:
+            if conn is not None:
+                conn.rollback()
             logger.warning(f"Failed to add message: {e}")
             sql._refresh_token()
             return None
+        finally:
+            if conn is not None:
+                conn.close()
 
     def get_messages(self, session_id: str, user_id: str) -> list[dict]:
         sql = self._get_sql()

@@ -168,22 +168,26 @@ class CosmosService:
         if not self.available:
             return False
         try:
-            # Delete session
+            if not self.session_exists(session_id, user_id):
+                raise PermissionError("Chat session not found or access denied")
             sessions = self._db.get_container_client(self.SESSIONS_CONTAINER)
-            sessions.delete_item(item=session_id, partition_key=user_id)
 
-            # Delete all messages in session
+            # Inspect ownership only; never expose or attribute ownerless legacy content.
             messages = self._db.get_container_client(self.MESSAGES_CONTAINER)
-            query = "SELECT c.id FROM c WHERE c.session_id = @sid AND c.user_id = @user_id"
+            query = "SELECT c.id, c.user_id FROM c WHERE c.session_id = @sid"
             items = list(messages.query_items(
-                query, parameters=[
-                    {"name": "@sid", "value": session_id},
-                    {"name": "@user_id", "value": user_id},
-                ],
+                query, parameters=[{"name": "@sid", "value": session_id}],
                 partition_key=session_id,
             ))
+            if any(not isinstance(item.get("user_id"), str) or not item["user_id"].strip() for item in items):
+                raise PermissionError(
+                    "Legacy chat messages have no verified owner. An administrator must "
+                    "verify and clean up ownership before deleting this session."
+                )
             for item in items:
-                messages.delete_item(item=item["id"], partition_key=session_id)
+                if item["user_id"] == user_id:
+                    messages.delete_item(item=item["id"], partition_key=session_id)
+            sessions.delete_item(item=session_id, partition_key=user_id)
             return True
         except Exception as e:
             logger.warning(f"Failed to delete session: {e}")
@@ -192,15 +196,20 @@ class CosmosService:
     # --- Chat Messages ---
 
     def add_message(self, session_id: str, role: str, content: str,
-                    sources: Optional[list[dict]] = None) -> Optional[dict]:
-        """Add a single message to a session."""
+                    sources: Optional[list[dict]] = None, *, user_id: str) -> Optional[dict]:
+        """Add a single message to a session owned by the specified user."""
         if not self.available:
             return None
         try:
+            if not user_id or not user_id.strip():
+                raise ValueError("Chat message owner is required")
+            if not self.session_exists(session_id, user_id):
+                raise PermissionError("Chat session not found or access denied")
             container = self._db.get_container_client(self.MESSAGES_CONTAINER)
             msg = {
                 "id": str(uuid.uuid4()),
                 "session_id": session_id,
+                "user_id": user_id,
                 "role": role,
                 "content": content,
                 "sources": sources or [],

@@ -68,9 +68,9 @@ class DbService:
     # ── Chat Messages ──
 
     def add_message(self, session_id: str, role: str, content: str,
-                    sources: Optional[list] = None) -> Optional[dict]:
+                    sources: Optional[list] = None, *, user_id: str) -> Optional[dict]:
         self._ensure_init()
-        return self._chat.add_message(session_id, role, content, sources)
+        return self._chat.add_message(session_id, role, content, sources, user_id=user_id)
 
     def get_messages(self, session_id: str, user_id: str) -> list[dict]:
         self._ensure_init()
