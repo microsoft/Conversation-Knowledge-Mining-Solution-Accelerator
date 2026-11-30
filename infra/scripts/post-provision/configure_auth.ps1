@@ -13,8 +13,6 @@
     ./infra/scripts/post-provision/configure_auth.ps1 -Phase PreProvision
 .EXAMPLE
     ./infra/scripts/post-provision/configure_auth.ps1 -Phase PostProvision
-.EXAMPLE
-    ./infra/scripts/post-provision/configure_auth.ps1 -Phase PostProvision -GenerateAdminApiKey
 #>
 [CmdletBinding()]
 param(
@@ -26,8 +24,7 @@ param(
     [string]$ResourceGroupName,
     [string]$FrontendAppName,
     [string]$BackendAppName,
-    [string]$AppDisplayName,
-    [switch]$GenerateAdminApiKey
+    [string]$AppDisplayName
 )
 
 $ErrorActionPreference = "Stop"
@@ -292,11 +289,6 @@ function Invoke-Main {
         Set-DeployerAdminRole -AppClientId $application.appId -Caller $account.user
         $backendSettings = @("AZURE_AD_TENANT_ID=$($account.tenantId)", "AZURE_AD_CLIENT_ID=$($application.appId)")
         $adminKey = Get-AzdEnvValue "ADMIN_API_KEY"
-        if (-not $adminKey -and $GenerateAdminApiKey) {
-            $adminKey = [System.Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32)).TrimEnd('=') -replace '[+/]', '-'
-            Save-AzdValue "ADMIN_API_KEY" $adminKey
-            Write-Host "Generated ADMIN_API_KEY and stored in azd env."
-        }
         if ($adminKey) { $backendSettings += "ADMIN_API_KEY=$adminKey" }
         Invoke-Az (@(
             "webapp", "config", "appsettings", "set", "--resource-group", $rg, "--name", $backend,
