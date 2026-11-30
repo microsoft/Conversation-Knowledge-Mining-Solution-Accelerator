@@ -255,35 +255,23 @@ elseif ($BackendUrl -eq "http://localhost:8000") {
 }
 
 function Get-ApiHeaders {
-    $adminKey = if (-not $ResourceGroupName) { $env:ADMIN_API_KEY } else { "" }
-    if (-not $adminKey) { $adminKey = Get-DeployValue "ADMIN_API_KEY" }
-    if ($adminKey) {
-        Write-Host "Using configured admin API key for script authentication" -ForegroundColor Yellow
-        return @{ "X-Admin-Api-Key" = $adminKey }
-    }
     $clientId = if (-not $ResourceGroupName) { $env:AZURE_AD_CLIENT_ID } else { "" }
     if (-not $clientId) { $clientId = Get-DeployValue "AZURE_AD_CLIENT_ID" }
     $tenantId = if (-not $ResourceGroupName) { $env:AZURE_AD_TENANT_ID } else { "" }
     if (-not $tenantId) { $tenantId = Get-DeployValue "AZURE_AD_TENANT_ID" }
     if (-not $clientId -or -not $tenantId) {
-        throw "Configure AZURE_AD_CLIENT_ID and AZURE_AD_TENANT_ID, or ADMIN_API_KEY, for the targeted backend. See docs/AppAuthentication.md."
+        throw "Configure AZURE_AD_CLIENT_ID and AZURE_AD_TENANT_ID for the targeted backend. See docs/AppAuthentication.md."
     }
     $token = az account get-access-token --tenant $tenantId --resource "api://$clientId" --query accessToken -o tsv 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $token -or "$token" -match '^ERROR:') {
-        throw "Could not obtain an API access token. Run az login for the API tenant, grant Azure CLI consent to the API scope, and assign the required app role; alternatively configure ADMIN_API_KEY. See docs/AppAuthentication.md."
+        throw "Could not obtain an API access token. Run az login for the API tenant and run configure_auth.ps1 -Phase PostProvision to configure scope consent and the deployer's Admin role. See docs/AppAuthentication.md."
     }
     return @{ Authorization = "Bearer $($token.Trim())" }
 }
 
 $headers = Get-ApiHeaders
 $env:BACKEND_URL = $BackendUrl
-$env:ADMIN_API_KEY = if ($headers.ContainsKey("X-Admin-Api-Key")) {
-    $headers["X-Admin-Api-Key"]
-} else { "" }
-$env:KM_API_ACCESS_TOKEN = if ($headers.ContainsKey("Authorization")) {
-    $headers["Authorization"] -replace '^Bearer ', ''
-} else { "" }
-$env:KM_API_AUTH_MODE = if ($headers.ContainsKey("X-Admin-Api-Key")) { "admin-key" } else { "token" }
+$env:KM_API_ACCESS_TOKEN = $headers["Authorization"] -replace '^Bearer ', ''
 
 # ── Wait for the backend's SQL connection to actually be ready ──
 # Right after a fresh deploy/restart, the container can come up and answer HTTP

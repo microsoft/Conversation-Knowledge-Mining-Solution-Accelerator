@@ -22,14 +22,19 @@ configuration never enables anonymous access. Client-supplied
   app roles, and Azure CLI scope preauthorization.
 - **PostProvision:** adds the deployed frontend's **SPA** redirect URI and synchronizes
   the API's `AZURE_AD_*` settings and frontend's `APP_AZURE_AD_*` settings, then
-  restarts both App Services. Existing redirects, roles, and permissions are preserved.
+  restarts both App Services. It assigns the signed-in Azure CLI deployer the
+  `Admin` app role so the same identity can upload/manage data from the UI and scripts.
+  Existing redirects, roles, and other users' assignments are preserved.
 
 Azure CLI and azd must both be signed in to the deployment tenant. The caller needs
 permission to create/manage Entra app registrations and service principals, plus
-App Service configuration permissions. A tenant mismatch or permission failure
-stops deployment. No client secret or automatic user role assignment is created.
-Assign users/groups to `Reader`, `Contributor`, or `Admin` explicitly through the
-enterprise application after setup; roleless users remain read-only.
+App Service configuration permissions and permission to assign Entra application
+roles (for example, Application Administrator or Cloud Application Administrator).
+Both tools must use the same deployment user; service-principal-only Azure CLI
+sign-in is not supported for assigning the deployer's user role.
+A tenant mismatch or permission failure stops deployment. No client secret is created.
+Only the deployer is automatically assigned `Admin`; assign other users/groups to
+`Reader`, `Contributor`, or `Admin` explicitly. Roleless users remain read-only.
 
 In Azure Portal, open **Microsoft Entra ID > Enterprise applications**, select
 your application, then open **Users and groups > Add user/group**. Select the
@@ -71,7 +76,8 @@ Optional parameters include `-ClientId`, `-TenantId`, `-SubscriptionId`,
 create/manage Entra app registrations and service principals, or permission to
 configure a registration created in advance. Direct ARM/Bicep deployments must
 supply both Entra IDs before starting the production backend. After running
-PostProvision, assign the required app roles and sign in again; the previous
+PostProvision, sign in again to refresh existing tokens and assign other users'
+required app roles; the previous
 anonymous/sample-user access and unsigned identity headers are no longer supported.
 
 ## Manual app registration
@@ -128,13 +134,19 @@ passes the IDs to both containers. There is no sample-user authentication mode.
 
 ## Scripts and service identities
 
-Provisioning scripts can use an Entra access token for this API, with an
-appropriate app role, or the existing optional `ADMIN_API_KEY` credential.
+Deployment data scripts use the signed-in user's Entra access token, not an
+admin key. PostProvision assigns the deployer `Admin`; `setup-data.ps1` verifies
+the API reports that role before changing data. Rerunning the scripts uses the
+same Azure CLI identity. If an older cached token lacks the role, sign out/in
+with Azure CLI and retry; sign out/in in the UI to refresh its token as well.
+Direct Python child-script runs require `KM_API_ACCESS_TOKEN` for this API.
+
+The backend still supports an explicitly configured optional `ADMIN_API_KEY`
+for separate service integrations, but `azd up` no longer generates one and
+the data scripts ignore existing keys.
 The key grants Admin access: protect it as a secret, rotate it when necessary,
 and never include it in frontend settings or source control. An unset key
 disables key-based access; an incorrect key returns HTTP 401.
-Both `setup-data.ps1` and `seed-data.ps1` prefer a configured admin key and request
-an Entra token only when no key is available.
 Without `-ResourceGroupName`, `setup-data.ps1` reads the authentication IDs from
 process environment variables first, then azd or `.env`. With an explicit resource
 group, it reads authentication settings only from that group's deployed backend.
