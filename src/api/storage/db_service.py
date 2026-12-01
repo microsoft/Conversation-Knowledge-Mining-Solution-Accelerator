@@ -52,6 +52,10 @@ class DbService:
         self._ensure_init()
         return self._chat.list_sessions(user_id, limit)
 
+    def session_exists(self, session_id: str, user_id: str) -> bool:
+        self._ensure_init()
+        return self._chat.session_exists(session_id, user_id)
+
     def update_session(self, session_id: str, user_id: str,
                        title: Optional[str] = None, message_count: Optional[int] = None) -> bool:
         self._ensure_init()
@@ -64,18 +68,16 @@ class DbService:
     # ── Chat Messages ──
 
     def add_message(self, session_id: str, role: str, content: str,
-                    sources: Optional[list] = None) -> Optional[dict]:
+                    sources: Optional[list] = None, *, user_id: str) -> Optional[dict]:
         self._ensure_init()
-        return self._chat.add_message(session_id, role, content, sources)
+        return self._chat.add_message(session_id, role, content, sources, user_id=user_id)
 
-    def get_messages(self, session_id: str) -> list[dict]:
+    def get_messages(self, session_id: str, user_id: str) -> list[dict]:
         self._ensure_init()
-        return self._chat.get_messages(session_id)
+        return self._chat.get_messages(session_id, user_id)
 
     def save_messages_bulk(self, session_id: str, messages: list[dict], user_id: str) -> bool:
         self._ensure_init()
-        if self._provider == "cosmos":
-            return self._chat.save_messages_bulk(session_id, messages)
         return self._chat.save_messages_bulk(session_id, messages, user_id)
 
     # ── Insights Cache ──

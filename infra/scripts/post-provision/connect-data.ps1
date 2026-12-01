@@ -5,6 +5,7 @@
 .DESCRIPTION
     Registers a data source (Azure AI Search, Fabric) directly
     in Azure SQL. No running backend required — works right after azd up.
+    Acquires an Entra API token before registration to notify a running backend.
     The app queries your source at runtime (no data movement).
 .EXAMPLE
     ./infra/scripts/post-provision/connect-data.ps1
@@ -44,8 +45,10 @@ function Get-DiscoveredWebAppName {
     param([string]$Rg, [string]$Prefix)
     if (-not $Rg) { return "" }
     $names = (az webapp list --resource-group $Rg --query "[].name" -o tsv 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $names) { return "" }
-    return (($names -split "`n") | Where-Object { $_ -like "$Prefix*" } | Select-Object -First 1).Trim()
+    if ($LASTEXITCODE -ne 0) { throw "Could not list App Services in resource group '$Rg'." }
+    $matches = @($names -split "\r?\n" | Where-Object { $_ -like "$Prefix*" } | ForEach-Object { $_.Trim() })
+    if ($matches.Count -ne 1) { throw "Expected exactly one $Prefix App Service in resource group '$Rg'; found $($matches.Count)." }
+    return $matches[0]
 }
 
 # Hydrate this process's environment from the deployed API App Service settings so
@@ -53,15 +56,48 @@ function Get-DiscoveredWebAppName {
 # truth, replacing stale session/.env values from a different environment.
 function Import-AppSettingsToEnv {
     param([string]$AppName, [string]$Rg, [switch]$Overwrite)
-    if (-not $AppName -or -not $Rg) { return }
+    if (-not $AppName -or -not $Rg) { throw "AppName and resource group are required to read backend configuration." }
     $json = (az webapp config appsettings list --name $AppName --resource-group $Rg -o json 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $json) { return }
-    try { $settings = $json | ConvertFrom-Json } catch { return }
+    if ($LASTEXITCODE -ne 0 -or -not $json) { throw "Could not read backend settings in resource group '$Rg'." }
+    $settings = $json | ConvertFrom-Json
     foreach ($s in $settings) {
         if ($s.name -and ($Overwrite -or -not (Test-Path "Env:$($s.name)"))) {
             Set-Item -Path "Env:$($s.name)" -Value $s.value
         }
     }
+}
+
+function Get-ConnectionSetting {
+    param([string]$Name, [string]$ProjectRoot)
+    $value = [Environment]::GetEnvironmentVariable($Name)
+    if (-not [string]::IsNullOrWhiteSpace($value)) { return $value.Trim() }
+    if ($ResourceGroupName) { return "" }
+    $value = Get-AzdEnvValue $Name
+    if ($value) { return $value }
+    $envFile = Join-Path $ProjectRoot ".env"
+    if (Test-Path $envFile) {
+        $line = Get-Content $envFile | Where-Object { $_ -match "^$Name=" } | Select-Object -First 1
+        if ($line) { return ($line -replace "^$Name=", '').Trim().Trim('"').Trim("'") }
+    }
+    return ""
+}
+
+function Set-ApiAccessToken {
+    param([string]$ProjectRoot)
+    $env:KM_API_ACCESS_TOKEN = ""
+    $clientId = Get-ConnectionSetting "AZURE_AD_CLIENT_ID" $ProjectRoot
+    $tenantId = Get-ConnectionSetting "AZURE_AD_TENANT_ID" $ProjectRoot
+    if (-not $clientId -or -not $tenantId) {
+        throw "Configure AZURE_AD_CLIENT_ID and AZURE_AD_TENANT_ID for the targeted backend. See docs/AppAuthentication.md."
+    }
+    $backendUrl = Get-ConnectionSetting "BACKEND_URL" $ProjectRoot
+    if (-not $backendUrl) { $backendUrl = Get-ConnectionSetting "API_APP_URL" $ProjectRoot }
+    if ($backendUrl) { $env:BACKEND_URL = $backendUrl }
+    $token = az account get-access-token --tenant $tenantId --resource "api://$clientId" --query accessToken -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $token -or "$token" -match '^ERROR:') {
+        throw "Could not obtain an API access token. Sign in to the API tenant and configure the deployer's app role with configure_auth.ps1 -Phase PostProvision. See docs/AppAuthentication.md."
+    }
+    $env:KM_API_ACCESS_TOKEN = "$token".Trim()
 }
 
 
@@ -167,8 +203,18 @@ if (-not (Test-Path $envFile) -and $azdAvailable) {
 $rgProvided = [bool]$ResourceGroupName
 if ($rgProvided) {
     $rgApiAppName = Get-DiscoveredWebAppName $ResourceGroupName "api-"
+    $env:AZURE_AD_CLIENT_ID = ""
+    $env:AZURE_AD_TENANT_ID = ""
+    $env:API_APP_URL = ""
     Import-AppSettingsToEnv -AppName $rgApiAppName -Rg $ResourceGroupName -Overwrite
+    $hostName = az webapp show --name $rgApiAppName --resource-group $ResourceGroupName --query defaultHostName -o tsv
+    if ($LASTEXITCODE -ne 0 -or -not $hostName -or "$hostName" -match '[/\s]') {
+        throw "Could not resolve the targeted backend App Service hostname."
+    }
+    $env:BACKEND_URL = "https://$("$hostName".Trim())"
 }
+
+Set-ApiAccessToken -ProjectRoot $projectRoot
 
 # Check Python dependencies
 $deps = @("azure-identity", "pyodbc")

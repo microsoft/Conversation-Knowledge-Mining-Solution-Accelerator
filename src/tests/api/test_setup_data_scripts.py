@@ -52,26 +52,35 @@ def test_local_backend_probe_uses_anonymous_root():
 
 
 @pytest.mark.parametrize("source", ["process", "azd"])
-def test_seed_data_prefers_admin_key_without_requesting_a_token(source):
+def test_seed_data_uses_entra_token_from_configured_ids(source):
     run_powershell(f"""
-        $env:ADMIN_API_KEY = '{'test-key' if source == 'process' else ''}'
+        $env:AZURE_AD_CLIENT_ID = '{'target-client' if source == 'process' else ''}'
+        $env:AZURE_AD_TENANT_ID = '{'target-tenant' if source == 'process' else ''}'
         function azd {{
-            if (($args -join ' ') -ne 'env get-value ADMIN_API_KEY') {{
-                throw 'Token configuration requested despite admin key'
+            switch ($args -join ' ') {{
+                'env get-value AZURE_AD_CLIENT_ID' {{ return 'target-client' }}
+                'env get-value AZURE_AD_TENANT_ID' {{ return 'target-tenant' }}
             }}
-            return 'test-key'
+            throw 'Unexpected azd setting requested'
+        }}
+        function az {{
+            if (($args -join ' ') -notlike '*--tenant target-tenant --resource api://target-client*') {{
+                throw 'Wrong token tenant or target'
+            }}
+            $global:LASTEXITCODE = 0
+            return 'test-token'
         }}
         $headers = Get-ApiHeaders
-        if ($headers['X-Admin-Api-Key'] -ne 'test-key' -or $headers.ContainsKey('Authorization')) {{
-            throw 'Admin key not preferred'
+        if ($headers.Authorization -ne 'Bearer test-token' -or $headers.Count -ne 1) {{
+            throw 'Entra token not used exclusively'
         }}
     """, filename="seed-data.ps1")
 
 
-def test_seed_data_uses_token_only_without_an_admin_key():
+def test_seed_data_reports_token_acquisition_failure():
     run_powershell("""
-        $env:ADMIN_API_KEY = ''
         $env:AZURE_AD_CLIENT_ID = 'target-client'
+        $env:AZURE_AD_TENANT_ID = 'target-tenant'
         function azd { return '' }
         function az {
             if (($args -join ' ') -notlike '*--resource api://target-client*') {
@@ -83,7 +92,7 @@ def test_seed_data_uses_token_only_without_an_admin_key():
         if ((Get-ApiHeaders).Authorization -ne 'Bearer test-token') { throw 'Token missing' }
         function az { $global:LASTEXITCODE = 1; return '' }
         try { Get-ApiHeaders; throw 'Token acquisition failure accepted' }
-        catch { if ($_.Exception.Message -notlike '*API access token or ADMIN_API_KEY*') { throw } }
+        catch { if ($_.Exception.Message -notlike '*Could not obtain an API access token*') { throw } }
     """, filename="seed-data.ps1")
 
 
@@ -103,20 +112,15 @@ def load_seed_main():
     return namespace
 
 
-@pytest.mark.parametrize("credential", ["ADMIN_API_KEY", "KM_API_ACCESS_TOKEN"])
-def test_seed_backend_notification_uses_selected_credentials(credential, monkeypatch):
+def test_seed_backend_notification_uses_entra_token(monkeypatch):
     import urllib.request
 
     namespace = load_seed_main()
-    monkeypatch.setenv("ADMIN_API_KEY", "")
-    monkeypatch.setenv("KM_API_ACCESS_TOKEN", "")
-    monkeypatch.setenv(credential, "test-credential")
+    monkeypatch.setenv("KM_API_ACCESS_TOKEN", "test-credential")
     with patch("os.path.exists", return_value=True), patch.object(urllib.request, "urlopen") as urlopen:
         namespace["main"]()
     request = urlopen.call_args.args[0]
-    header = "X-admin-api-key" if credential == "ADMIN_API_KEY" else "Authorization"
-    value = "test-credential" if credential == "ADMIN_API_KEY" else "Bearer test-credential"
-    assert request.get_header(header) == value
+    assert request.get_header("Authorization") == "Bearer test-credential"
 
 
 def notify_connected_backend():
@@ -136,17 +140,12 @@ def notify_connected_backend():
     exec(compile(ast.Module(body=main.body[start:start + 2], type_ignores=[]), str(path), "exec"), namespace)
 
 
-@pytest.mark.parametrize("credential", ["ADMIN_API_KEY", "KM_API_ACCESS_TOKEN"])
-def test_connected_backend_notification_uses_selected_credentials(credential, monkeypatch):
+def test_connected_backend_notification_uses_entra_token(monkeypatch):
     import urllib.request
 
-    monkeypatch.setenv("ADMIN_API_KEY", "")
-    monkeypatch.setenv("KM_API_ACCESS_TOKEN", "")
-    monkeypatch.setenv(credential, "test-credential")
+    monkeypatch.setenv("KM_API_ACCESS_TOKEN", "test-credential")
     with patch.object(urllib.request, "urlopen") as urlopen:
         urlopen.return_value.__enter__.return_value.status = 200
         notify_connected_backend()
     request = urlopen.call_args.args[0]
-    header = "X-admin-api-key" if credential == "ADMIN_API_KEY" else "Authorization"
-    value = "test-credential" if credential == "ADMIN_API_KEY" else "Bearer test-credential"
-    assert request.get_header(header) == value
+    assert request.get_header("Authorization") == "Bearer test-credential"

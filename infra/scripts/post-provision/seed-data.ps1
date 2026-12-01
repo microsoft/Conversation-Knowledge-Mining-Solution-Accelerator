@@ -38,26 +38,21 @@ if ($BackendUrl -eq "http://localhost:8000") {
 }
 
 function Get-ApiHeaders {
-    $adminKey = $env:ADMIN_API_KEY
-    if (-not $adminKey) {
-        $adminKey = azd env get-value ADMIN_API_KEY 2>$null
-    }
-    if ($adminKey) {
-        Write-Host "Using configured admin API key for script authentication" -ForegroundColor Yellow
-        return @{ "X-Admin-Api-Key" = $adminKey }
-    }
-
     Write-Host "Getting access token..." -ForegroundColor Yellow
     $clientId = $env:AZURE_AD_CLIENT_ID
     if (-not $clientId) {
         $clientId = azd env get-value AZURE_AD_CLIENT_ID 2>$null
     }
-    if (-not $clientId) {
-        throw "Configure AZURE_AD_CLIENT_ID or ADMIN_API_KEY. See docs/AppAuthentication.md."
+    $tenantId = $env:AZURE_AD_TENANT_ID
+    if (-not $tenantId) {
+        $tenantId = azd env get-value AZURE_AD_TENANT_ID 2>$null
     }
-    $token = az account get-access-token --resource "api://$clientId" --query accessToken -o tsv 2>$null
+    if (-not $clientId -or -not $tenantId) {
+        throw "Configure AZURE_AD_CLIENT_ID and AZURE_AD_TENANT_ID. See docs/AppAuthentication.md."
+    }
+    $token = az account get-access-token --tenant $tenantId --resource "api://$clientId" --query accessToken -o tsv 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $token -or "$token" -match '^ERROR:') {
-        throw "An API access token or ADMIN_API_KEY is required. See docs/AppAuthentication.md."
+        throw "Could not obtain an API access token. Run az login for the API tenant and configure_auth.ps1 -Phase PostProvision for the deployer's Admin role. See docs/AppAuthentication.md."
     }
     return @{ Authorization = "Bearer $token" }
 }
