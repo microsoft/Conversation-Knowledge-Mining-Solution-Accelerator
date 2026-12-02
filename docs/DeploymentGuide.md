@@ -329,7 +329,7 @@ azd up
 
 `azd up` runs the hooks defined in [azure.yaml](../azure.yaml) and performs the following steps automatically — no separate manual deploy step is required:
 
-1. **Pre-provision** — Creates/reuses the Entra registration, saves subscription/tenant/client IDs, and generates an `ADMIN_API_KEY` in the `azd` environment.
+1. **Pre-provision** — Creates/reuses the Entra registration and saves subscription/tenant/client IDs.
 2. **Provision** — Creates all Azure resources using the Bicep templates in `infra/`. The backend and frontend App Services start with a temporary placeholder image.
 3. **Post-provision** — Runs automatically after provisioning:
    - Adds the frontend SPA redirect URI and synchronizes authentication settings on both App Services.
@@ -447,8 +447,9 @@ The deployment hooks have already configured authentication. After deployment:
 
 1. Verify frontend sign-in succeeds and authenticated API requests are accepted.
    The hooks configure the Entra IDs and frontend SPA redirect automatically.
-2. Assign `Contributor` or `Admin` app roles through the enterprise application
-   to users who manage data. Users without an assigned role have read-only access.
+2. The deployer is assigned `Admin` automatically. Sign out/in to refresh existing
+   UI tokens. Assign `Contributor` or `Admin` app roles through the enterprise application
+   to other users who manage data. Users without an assigned role have read-only access.
    See the [illustrated role-assignment steps](./AppAuthentication.md#automated-deployment-setup).
 3. When upgrading an existing deployment, run
    `configure_auth.ps1 -Phase PostProvision` from that deployment's selected azd

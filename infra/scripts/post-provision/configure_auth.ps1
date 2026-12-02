@@ -7,7 +7,8 @@
     PreProvision saves the subscription, tenant, and client IDs in the selected azd
     environment before production startup. PostProvision also adds the frontend SPA
     redirect URI and synchronizes authentication settings on both App Services.
-    No client secret is created and no user is automatically assigned an app role.
+    PostProvision assigns the signed-in Azure CLI user or service principal the Admin app role.
+    No client secret is created.
 .EXAMPLE
     ./infra/scripts/post-provision/configure_auth.ps1 -Phase PreProvision
 .EXAMPLE
@@ -103,6 +104,53 @@ function Get-DeploymentAppName {
         throw "Expected one $Prefix App Service in '$Rg'. Pass its app name explicitly or configure $EnvironmentKey."
     }
     return $matches[0].Trim()
+}
+
+function Set-DeployerAdminRole {
+    param([string]$AppClientId, [psobject]$Caller)
+    if ($Caller.type -eq "user") {
+        $principalId = Invoke-Az @("ad", "signed-in-user", "show", "--query", "id", "--output", "tsv")
+        $memberType = "User"
+        $collection = "users"
+    } elseif ($Caller.type -eq "servicePrincipal") {
+        Assert-Guid $Caller.name "Deployment service principal client ID"
+        $principalId = Invoke-Az @("ad", "sp", "show", "--id", $Caller.name, "--query", "id", "--output", "tsv")
+        $memberType = "Application"
+        $collection = "servicePrincipals"
+    } else {
+        throw "Unsupported Azure CLI deployment identity. Sign in as a user or service principal."
+    }
+    Assert-Guid $principalId "Signed-in deployer object ID"
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        $sp = Invoke-Az @("ad", "sp", "show", "--id", $AppClientId, "--output", "json") | ConvertFrom-Json
+        $role = $sp.appRoles | Where-Object { $_.value -ceq "Admin" -and $_.isEnabled -and $_.allowedMemberTypes -contains $memberType } |
+            Select-Object -First 1
+        if ($role) { break }
+        Start-Sleep -Seconds 5
+    }
+    if (-not $role) { throw "The Admin app role must support $memberType and propagate to the enterprise application. Retry PostProvision." }
+    Assert-Guid $sp.id "Enterprise application object ID"
+    $url = "https://graph.microsoft.com/v1.0/$collection/$principalId/appRoleAssignments"
+    while ($url) {
+        $page = Invoke-Az @("rest", "--method", "get", "--url", $url, "--output", "json") | ConvertFrom-Json
+        if ($page.value | Where-Object { $_.resourceId -eq $sp.id -and $_.appRoleId -eq $role.id }) {
+            Write-Host "Deployer already has the Admin app role." -ForegroundColor Green
+            return
+        }
+        $url = $page.'@odata.nextLink'
+    }
+    $file = New-TemporaryFile
+    try {
+        @{ principalId = $principalId; resourceId = $sp.id; appRoleId = $role.id } |
+            ConvertTo-Json -Compress | Set-Content -LiteralPath $file.FullName -Encoding utf8 -NoNewline
+        Invoke-Az @(
+            "rest", "--method", "post", "--url", "https://graph.microsoft.com/v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo",
+            "--headers", "Content-Type=application/json", "--body", "@$($file.FullName)", "--output", "none"
+        ) | Out-Null
+    } finally {
+        Remove-Item -LiteralPath $file.FullName -Force
+    }
+    Write-Host "Assigned the deployer the Admin app role. Sign in again in the UI to refresh existing tokens." -ForegroundColor Green
 }
 
 function Set-AppRegistration {
@@ -238,10 +286,12 @@ function Invoke-Main {
     }
 
     if ($Phase -eq "PostProvision") {
-        Invoke-Az @(
+        Set-DeployerAdminRole -AppClientId $application.appId -Caller $account.user
+        $backendSettings = @("AZURE_AD_TENANT_ID=$($account.tenantId)", "AZURE_AD_CLIENT_ID=$($application.appId)")
+        Invoke-Az (@(
             "webapp", "config", "appsettings", "set", "--resource-group", $rg, "--name", $backend,
-            "--settings", "AZURE_AD_TENANT_ID=$($account.tenantId)", "AZURE_AD_CLIENT_ID=$($application.appId)", "--output", "none"
-        ) | Out-Null
+            "--settings"
+        ) + $backendSettings + @("--output", "none")) | Out-Null
         Invoke-Az @(
             "webapp", "config", "appsettings", "set", "--resource-group", $rg, "--name", $frontend,
             "--settings", "APP_AZURE_AD_TENANT_ID=$($account.tenantId)", "APP_AZURE_AD_CLIENT_ID=$($application.appId)", "--output", "none"
@@ -251,7 +301,7 @@ function Invoke-Main {
         }
     }
     Write-Host "Authentication configured ($Phase). Client ID: $($application.appId)" -ForegroundColor Green
-    Write-Host "Assign Reader, Contributor, or Admin roles explicitly through the enterprise application. No user roles were assigned."
+    Write-Host "Assign other users Reader, Contributor, or Admin roles explicitly through the enterprise application."
 }
 
 if ($MyInvocation.InvocationName -ne ".") {

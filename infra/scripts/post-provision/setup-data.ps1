@@ -67,6 +67,19 @@ if (-not (Test-Path $pythonExe)) { $pythonExe = "python" }
 # Cache of the deployed backend's app settings, populated once per resource group.
 $script:RgAppSettingsCache = $null
 
+function Get-DiscoveredBackendAppName {
+    param([string]$Rg)
+    $names = az webapp list --resource-group $Rg --query "[].name" -o tsv 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not list backend App Services in resource group '$Rg'. Check Azure CLI sign-in and permissions."
+    }
+    $apiApps = @($names -split "\r?\n" | Where-Object { $_ -like "api-*" } | ForEach-Object { $_.Trim() })
+    if ($apiApps.Count -ne 1) {
+        throw "Expected exactly one api-* App Service in resource group '$Rg'; found $($apiApps.Count)."
+    }
+    return $apiApps[0]
+}
+
 # Read every app setting from the api-* App Service in the resource group (cached).
 # This is the source of truth when a resource group is targeted explicitly.
 function Get-RgAppSettings {
@@ -75,19 +88,15 @@ function Get-RgAppSettings {
     if ($null -ne $script:RgAppSettingsCache) { return $script:RgAppSettingsCache }
 
     $settings = @{}
-    $names = (az webapp list --resource-group $Rg --query "[].name" -o tsv 2>$null)
-    if ($LASTEXITCODE -eq 0 -and $names) {
-        $apiApp = (($names -split "`n") | Where-Object { $_ -like "api-*" } | Select-Object -First 1)
-        if ($apiApp) {
-            $json = (az webapp config appsettings list --name $apiApp.Trim() --resource-group $Rg -o json 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $json) {
-                try {
-                    foreach ($kv in ($json | ConvertFrom-Json)) { $settings[$kv.name] = $kv.value }
-                } catch {
-                    Write-Warning "Could not parse backend app settings: $_"
-                }
-            }
-        }
+    $apiApp = Get-DiscoveredBackendAppName $Rg
+    $json = az webapp config appsettings list --name $apiApp --resource-group $Rg -o json 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $json) {
+        throw "Could not read backend app settings in resource group '$Rg'. Check Azure CLI sign-in and permissions."
+    }
+    try {
+        foreach ($kv in ($json | ConvertFrom-Json)) { $settings[$kv.name] = $kv.value }
+    } catch {
+        throw "Could not parse backend app settings: $_"
     }
     $script:RgAppSettingsCache = $settings
     return $settings
@@ -121,11 +130,8 @@ function Get-DeployValue {
 function Get-DiscoveredBackendUrl {
     param([string]$Rg)
     if (-not $Rg) { return "" }
-    $names = (az webapp list --resource-group $Rg --query "[].name" -o tsv 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $names) { return "" }
-    $apiApp = (($names -split "`n") | Where-Object { $_ -like "api-*" } | Select-Object -First 1)
-    if (-not $apiApp) { return "" }
-    $hostName = (az webapp show --name $apiApp.Trim() --resource-group $Rg --query defaultHostName -o tsv 2>$null)
+    $apiApp = Get-DiscoveredBackendAppName $Rg
+    $hostName = (az webapp show --name $apiApp --resource-group $Rg --query defaultHostName -o tsv 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $hostName) { return "" }
     return "https://$($hostName.Trim())"
 }
@@ -212,7 +218,27 @@ elseif ($BackendUrl -eq "http://localhost:8000") {
         Write-Host "Using local backend: $BackendUrl" -ForegroundColor Yellow
     } else {
         if ($AllowDeployedFallback -or $env:KM_ALLOW_DEPLOYED_BACKEND_FALLBACK -eq "1") {
-            $azdUrl = azd env get-value SERVICE_BACKEND_URI 2>$null
+            $azdResourceGroup = azd env get-value RESOURCE_GROUP_NAME 2>$null
+            if ($LASTEXITCODE -ne 0 -or -not $azdResourceGroup -or "$azdResourceGroup" -match '^ERROR:') {
+                throw "Could not resolve RESOURCE_GROUP_NAME. Select the deployment's azd environment or pass -ResourceGroupName explicitly."
+            }
+            $deploymentSubscription = azd env get-value AZURE_SUBSCRIPTION_ID 2>$null
+            $subscriptionGuid = [guid]::Empty
+            if ($LASTEXITCODE -ne 0 -or
+                -not [guid]::TryParse("$deploymentSubscription", [ref]$subscriptionGuid) -or
+                $subscriptionGuid -eq [guid]::Empty) {
+                throw "Could not resolve a valid deployment subscription (AZURE_SUBSCRIPTION_ID). Select the deployment's azd environment."
+            }
+            az account set --subscription $subscriptionGuid.ToString() | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Could not select the deployment subscription. Check Azure CLI sign-in and subscription access."
+            }
+            $currentSubscription = az account show --query id -o tsv
+            if ($LASTEXITCODE -ne 0 -or "$currentSubscription".Trim() -ne $subscriptionGuid.ToString()) {
+                throw "Could not validate the deployment subscription. Backend discovery stopped."
+            }
+            $ResourceGroupName = "$azdResourceGroup".Trim()
+            $azdUrl = Get-DiscoveredBackendUrl $ResourceGroupName
             if ($azdUrl) {
                 Write-Host "Using deployed backend: $azdUrl" -ForegroundColor Yellow
                 $BackendUrl = $azdUrl
@@ -229,35 +255,23 @@ elseif ($BackendUrl -eq "http://localhost:8000") {
 }
 
 function Get-ApiHeaders {
-    $adminKey = if (-not $ResourceGroupName) { $env:ADMIN_API_KEY } else { "" }
-    if (-not $adminKey) { $adminKey = Get-DeployValue "ADMIN_API_KEY" }
-    if ($adminKey) {
-        Write-Host "Using configured admin API key for script authentication" -ForegroundColor Yellow
-        return @{ "X-Admin-Api-Key" = $adminKey }
-    }
     $clientId = if (-not $ResourceGroupName) { $env:AZURE_AD_CLIENT_ID } else { "" }
     if (-not $clientId) { $clientId = Get-DeployValue "AZURE_AD_CLIENT_ID" }
     $tenantId = if (-not $ResourceGroupName) { $env:AZURE_AD_TENANT_ID } else { "" }
     if (-not $tenantId) { $tenantId = Get-DeployValue "AZURE_AD_TENANT_ID" }
     if (-not $clientId -or -not $tenantId) {
-        throw "Configure AZURE_AD_CLIENT_ID and AZURE_AD_TENANT_ID, or ADMIN_API_KEY, for the targeted backend. See docs/AppAuthentication.md."
+        throw "Configure AZURE_AD_CLIENT_ID and AZURE_AD_TENANT_ID for the targeted backend. See docs/AppAuthentication.md."
     }
     $token = az account get-access-token --tenant $tenantId --resource "api://$clientId" --query accessToken -o tsv 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $token -or "$token" -match '^ERROR:') {
-        throw "Could not obtain an API access token. Run az login for the API tenant, grant Azure CLI consent to the API scope, and assign the required app role; alternatively configure ADMIN_API_KEY. See docs/AppAuthentication.md."
+        throw "Could not obtain an API access token. Run az login for the API tenant and run configure_auth.ps1 -Phase PostProvision to configure scope consent and the deployer's Admin role. See docs/AppAuthentication.md."
     }
     return @{ Authorization = "Bearer $($token.Trim())" }
 }
 
 $headers = Get-ApiHeaders
 $env:BACKEND_URL = $BackendUrl
-$env:ADMIN_API_KEY = if ($headers.ContainsKey("X-Admin-Api-Key")) {
-    $headers["X-Admin-Api-Key"]
-} else { "" }
-$env:KM_API_ACCESS_TOKEN = if ($headers.ContainsKey("Authorization")) {
-    $headers["Authorization"] -replace '^Bearer ', ''
-} else { "" }
-$env:KM_API_AUTH_MODE = if ($headers.ContainsKey("X-Admin-Api-Key")) { "admin-key" } else { "token" }
+$env:KM_API_ACCESS_TOKEN = $headers["Authorization"] -replace '^Bearer ', ''
 
 # ── Wait for the backend's SQL connection to actually be ready ──
 # Right after a fresh deploy/restart, the container can come up and answer HTTP
